@@ -1,0 +1,34 @@
+{
+  "name": "crypto-payment-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Non-custodial watch-only USDT/TRON payment gateway",
+  "scripts": {
+    "dev": "concurrently \"npm run dev:api\" \"npm run dev:web\" \"npm run dev:worker\"",
+    "dev:api": "npm run dev --workspace=apps/api",
+    "dev:web": "npm run dev --workspace=apps/web",
+    "dev:worker": "npm run dev --workspace=apps/worker",
+    "build": "npm run build --workspaces",
+    "build:api": "npm run build --workspace=apps/api",
+    "build:web": "npm run build --workspace=apps/web",
+    "build:worker": "npm run build --workspace=apps/worker",
+    "test": "npm run test --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "db:generate": "npm run db:generate --workspace=packages/prisma",
+    "db:migrate": "npm run db:migrate --workspace=packages/prisma",
+    "db:push": "npm run db:push --workspace=packages/prisma",
+    "db:seed": "npm run db:seed --workspace=packages/prisma",
+    "generate:xpub": "node scripts/offline-generate-xpub.js"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "devDependencies": {
+    "concurrently": "^8.2.2",
+    "typescript": "^5.3.3"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

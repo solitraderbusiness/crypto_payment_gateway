@@ -1,0 +1,306 @@
+// Prisma schema for Non-Custodial USDT/TRON Payment Gateway
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// MERCHANT & AUTH
+// ============================================
+
+model Merchant {
+  id                    String   @id @default(uuid())
+  email                 String   @unique
+  passwordHash          String   @map("password_hash")
+  displayName           String   @map("display_name")
+
+  // Payout configuration
+  defaultPayoutAddress  String?  @map("default_payout_address")
+
+  // Webhook configuration
+  webhookUrl            String?  @map("webhook_url")
+  webhookSecret         String   @map("webhook_secret")
+
+  // 2FA ready (optional implementation)
+  twoFactorSecret       String?  @map("two_factor_secret")
+  twoFactorEnabled      Boolean  @default(false) @map("two_factor_enabled")
+
+  // HD Wallet derivation - merchant index for address generation
+  // Path: m/44'/195'/{merchantIndex}'/0/{invoiceIndex}
+  merchantIndex         Int      @unique @map("merchant_index")
+
+  // Security: track password changes for re-auth requirements
+  passwordChangedAt     DateTime @default(now()) @map("password_changed_at")
+
+  // Timestamps
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  products              Product[]
+  invoices              Invoice[]
+  webhookDeliveries     WebhookDelivery[]
+  auditLogs             AuditLog[]
+
+  @@map("merchants")
+}
+
+// ============================================
+// PRODUCTS & PAYMENT LINKS
+// ============================================
+
+model Product {
+  id                    String   @id @default(uuid())
+  merchantId            String   @map("merchant_id")
+
+  name                  String
+  description           String?
+  priceUsdt             Decimal  @map("price_usdt") @db.Decimal(20, 6)
+  active                Boolean  @default(true)
+
+  // Override merchant default payout address
+  payoutAddressOverride String?  @map("payout_address_override")
+
+  // Redirect URL after successful payment
+  successUrl            String?  @map("success_url")
+
+  // Custom metadata (JSON)
+  metadataJson          Json?    @map("metadata_json")
+
+  // Timestamps
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  merchant              Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  paymentLinks          PaymentLink[]
+  invoices              Invoice[]
+
+  @@index([merchantId])
+  @@map("products")
+}
+
+model PaymentLink {
+  id                    String   @id @default(uuid())
+  productId             String   @map("product_id")
+
+  // Random, non-guessable slug for public URL
+  slug                  String   @unique
+  active                Boolean  @default(true)
+
+  // Timestamps
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  product               Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  invoices              Invoice[]
+
+  @@index([slug])
+  @@map("payment_links")
+}
+
+// ============================================
+// INVOICES & PAYMENTS
+// ============================================
+
+enum InvoiceStatus {
+  PENDING
+  PARTIAL
+  PAID
+  EXPIRED
+  CANCELLED
+}
+
+model Invoice {
+  id                    String        @id @default(uuid())
+  merchantId            String        @map("merchant_id")
+  productId             String?       @map("product_id")
+  paymentLinkId         String?       @map("payment_link_id")
+
+  // Amount and currency
+  amountUsdt            Decimal       @map("amount_usdt") @db.Decimal(20, 6)
+  currency              String        @default("USDT")
+  chain                 String        @default("TRON")
+  contractAddress       String        @map("contract_address")
+
+  // Unique deposit address for this invoice
+  depositAddress        String        @map("deposit_address")
+
+  // HD derivation path for audit/recovery
+  derivationPath        String        @map("derivation_path")
+
+  // Invoice index within merchant for derivation
+  invoiceIndex          Int           @map("invoice_index")
+
+  // Status tracking
+  status                InvoiceStatus @default(PENDING)
+
+  // Partial payment tracking
+  paidAmount            Decimal       @default(0) @map("paid_amount") @db.Decimal(20, 6)
+
+  // Timestamps
+  expiresAt             DateTime      @map("expires_at")
+  paidAt                DateTime?     @map("paid_at")
+  createdAt             DateTime      @default(now()) @map("created_at")
+  updatedAt             DateTime      @updatedAt @map("updated_at")
+
+  // Relations
+  merchant              Merchant      @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  product               Product?      @relation(fields: [productId], references: [id], onDelete: SetNull)
+  paymentLink           PaymentLink?  @relation(fields: [paymentLinkId], references: [id], onDelete: SetNull)
+  payments              Payment[]
+  webhookDeliveries     WebhookDelivery[]
+
+  @@unique([merchantId, invoiceIndex])
+  @@index([depositAddress])
+  @@index([status, expiresAt])
+  @@index([merchantId, status])
+  @@map("invoices")
+}
+
+model Payment {
+  id                    String   @id @default(uuid())
+  invoiceId             String   @map("invoice_id")
+
+  // Transaction details
+  txid                  String   @unique
+  fromAddress           String   @map("from_address")
+  toAddress             String   @map("to_address")
+  amountUsdt            Decimal  @map("amount_usdt") @db.Decimal(20, 6)
+
+  // Raw amount from chain (before decimal conversion)
+  amountRaw             String   @map("amount_raw")
+
+  // Block information
+  blockNumber           BigInt?  @map("block_number")
+  blockTime             DateTime @map("block_time")
+
+  // Was this payment received after invoice expired?
+  isPostExpiry          Boolean  @default(false) @map("is_post_expiry")
+
+  // Is this an extra payment (after invoice was already paid)?
+  isExtra               Boolean  @default(false) @map("is_extra")
+
+  // Raw event data for audit
+  rawJson               Json     @map("raw_json")
+
+  // Timestamps
+  createdAt             DateTime @default(now()) @map("created_at")
+
+  // Relations
+  invoice               Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId])
+  @@map("payments")
+}
+
+// ============================================
+// WEBHOOKS
+// ============================================
+
+enum WebhookEventType {
+  INVOICE_PAID
+  INVOICE_EXPIRED
+  INVOICE_PARTIAL
+  PAYMENT_RECEIVED
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  EXHAUSTED
+}
+
+model WebhookDelivery {
+  id                    String                @id @default(uuid())
+  merchantId            String                @map("merchant_id")
+  invoiceId             String                @map("invoice_id")
+
+  // Event details
+  eventId               String                @unique @map("event_id")
+  eventType             WebhookEventType      @map("event_type")
+
+  // Delivery details
+  url                   String
+  payloadJson           Json                  @map("payload_json")
+
+  // Retry tracking
+  status                WebhookDeliveryStatus @default(PENDING)
+  attemptCount          Int                   @default(0) @map("attempt_count")
+  maxAttempts           Int                   @default(10) @map("max_attempts")
+  nextAttemptAt         DateTime?             @map("next_attempt_at")
+
+  // Response tracking
+  lastStatusCode        Int?                  @map("last_status_code")
+  lastError             String?               @map("last_error")
+  lastAttemptAt         DateTime?             @map("last_attempt_at")
+
+  // Timestamps
+  createdAt             DateTime              @default(now()) @map("created_at")
+  updatedAt             DateTime              @updatedAt @map("updated_at")
+
+  // Relations
+  merchant              Merchant              @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  invoice               Invoice               @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([merchantId])
+  @@map("webhook_deliveries")
+}
+
+// ============================================
+// AUDIT LOGGING
+// ============================================
+
+model AuditLog {
+  id                    String   @id @default(uuid())
+  merchantId            String?  @map("merchant_id")
+
+  // What changed
+  entityType            String   @map("entity_type")
+  entityId              String   @map("entity_id")
+  action                String
+
+  // Who made the change
+  actorType             String   @map("actor_type") // 'merchant', 'system', 'worker'
+  actorId               String?  @map("actor_id")
+
+  // Change details
+  previousState         Json?    @map("previous_state")
+  newState              Json?    @map("new_state")
+  metadata              Json?
+
+  // Request context
+  ipAddress             String?  @map("ip_address")
+  userAgent             String?  @map("user_agent")
+
+  // Timestamps
+  createdAt             DateTime @default(now()) @map("created_at")
+
+  // Relations
+  merchant              Merchant? @relation(fields: [merchantId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([merchantId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ============================================
+// SYSTEM STATE (for watcher)
+// ============================================
+
+model SystemState {
+  key                   String   @id
+  value                 String
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  @@map("system_state")
+}
