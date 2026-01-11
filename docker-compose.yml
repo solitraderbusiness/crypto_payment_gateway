@@ -1,0 +1,126 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: payment_gateway
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - payment-network
+
+  # Redis (for future BullMQ if needed)
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - payment-network
+
+  # API Server
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/payment_gateway?schema=public
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET}
+      API_URL: ${API_URL:-http://localhost:3001}
+      WEB_URL: ${WEB_URL:-http://localhost:3000}
+      TRON_NETWORK: ${TRON_NETWORK:-mainnet}
+      TRONGRID_API_KEY: ${TRONGRID_API_KEY:-}
+      USDT_CONTRACT_ADDRESS: ${USDT_CONTRACT_ADDRESS:-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t}
+      MASTER_XPUB: ${MASTER_XPUB}
+      INVOICE_EXPIRY_MINUTES: ${INVOICE_EXPIRY_MINUTES:-30}
+      SANDBOX_MODE: ${SANDBOX_MODE:-false}
+    ports:
+      - "3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - payment-network
+    restart: unless-stopped
+
+  # Background Worker (Watcher + Webhooks)
+  worker:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/payment_gateway?schema=public
+      REDIS_URL: redis://redis:6379
+      TRON_NETWORK: ${TRON_NETWORK:-mainnet}
+      TRONGRID_API_KEY: ${TRONGRID_API_KEY:-}
+      USDT_CONTRACT_ADDRESS: ${USDT_CONTRACT_ADDRESS:-TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t}
+      CHAIN_POLL_INTERVAL_MS: ${CHAIN_POLL_INTERVAL_MS:-15000}
+      WEBHOOK_MAX_RETRIES: ${WEBHOOK_MAX_RETRIES:-10}
+      SANDBOX_MODE: ${SANDBOX_MODE:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - payment-network
+    restart: unless-stopped
+
+  # Next.js Web Frontend
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: ${API_URL:-http://localhost:3001}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    networks:
+      - payment-network
+    restart: unless-stopped
+
+  # Database migrations (run once)
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    command: sh -c "npx prisma migrate deploy && npx prisma db seed"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/payment_gateway?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - payment-network
+    profiles:
+      - migrate
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  payment-network:
+    driver: bridge
